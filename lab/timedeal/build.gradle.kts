@@ -57,6 +57,22 @@ kotlin {
     }
 }
 
+// 컨테이너 이미지 버전은 .env에서 읽는다.
+val envFile = file(".env")
+
 tasks.withType<Test> {
     useJUnitPlatform()
+    inputs.files(envFile)
+    doFirst {
+        if (!envFile.exists()) {
+            throw GradleException(".env가 없습니다. cp .env.example .env 를 실행하세요.")
+        }
+        systemProperties(
+            envFile
+                .readLines()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && !it.startsWith("#") }
+                .associate { it.substringBefore("=").trim() to it.substringAfter("=").trim() },
+        )
+    }
 }

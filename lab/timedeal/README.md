@@ -35,6 +35,16 @@ Streams 단계에서는 반영을 워커로 옮겨, 처리 중 실패한 작업�
 - JDK 25
 - Docker
 
+## 실행 준비
+
+컨테이너 이미지 버전은 `.env`에서 읽는다. `.env`는 커밋하지 않으므로 처음 한 번 복사한다.
+
+```bash
+cp .env.example .env
+```
+
+기준 버전은 `.env.example`이다. 버전을 바꿀 때는 `.env.example`을 고친다.
+
 ## 실행
 
 ```bash

@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: 'postgres:18.7'
+    image: '${POSTGRES_IMAGE:?POSTGRES_IMAGE가 없습니다. cp .env.example .env 를 실행하세요}'
     environment:
       - 'POSTGRES_DB=timedeal'
       - 'POSTGRES_PASSWORD=aa'
@@ -8,6 +8,6 @@ services:
     ports:
       - '5432:5432'
   redis:
-    image: 'redis:8.2.11'
+    image: '${REDIS_IMAGE:?REDIS_IMAGE가 없습니다. cp .env.example .env 를 실행하세요}'
     ports:
       - '6379:6379'
