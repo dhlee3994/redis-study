@@ -2,12 +2,14 @@ package me.dhlee.timedeal.order
 
 import io.kotest.assertions.assertSoftly
 import io.kotest.matchers.collections.shouldHaveSize
+import io.kotest.matchers.ints.shouldBeInRange
 import io.kotest.matchers.shouldBe
 import me.dhlee.timedeal.IntegrationSpec
 import me.dhlee.timedeal.deal.DEFAULT_DEAL_PRICE
 import me.dhlee.timedeal.deal.TimeDealRepository
 import me.dhlee.timedeal.deal.remainingQuantity
 import me.dhlee.timedeal.deal.saveOpenDeal
+import org.springframework.data.redis.core.StringRedisTemplate
 import org.springframework.jdbc.core.JdbcTemplate
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -17,7 +19,10 @@ class OrderConcurrencyTest(
     orderService: OrderService,
     timeDealRepository: TimeDealRepository,
     jdbcTemplate: JdbcTemplate,
+    redis: StringRedisTemplate,
 ) : IntegrationSpec({
+        fun redisStock(dealId: Long) = redis.opsForValue().get(DealStockGate.stockKey(dealId))?.toInt()
+
         fun placeOrdersConcurrently(
             userIds: List<Long>,
             dealId: Long,
@@ -58,6 +63,7 @@ class OrderConcurrencyTest(
                     List(requestCount - stock) { RejectReason.SOLD_OUT }
                 jdbcTemplate.remainingQuantity(dealId) shouldBe 0
                 jdbcTemplate.orderCount(dealId) shouldBe stock
+                redisStock(dealId) shouldBe 0
             }
         }
 
@@ -77,6 +83,9 @@ class OrderConcurrencyTest(
                 existing.map { it.order.id }.toSet() shouldBe created.map { it.order.id }.toSet()
                 jdbcTemplate.remainingQuantity(dealId) shouldBe stock - 1
                 jdbcTemplate.orderCount(dealId) shouldBe 1
+                // 예약 없이 우회한 요청이 먼저 주문을 만들고 예약한 요청이 되돌리면 Redis가 DB보다 1 많을 수 있다.
+                // 많은 쪽은 DB 조건부 차감이 막으므로 안전하다. 적으면 안 된다.
+                redisStock(dealId)!! shouldBeInRange (stock - 1)..stock
             }
         }
     })

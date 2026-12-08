@@ -9,6 +9,7 @@ import org.springframework.transaction.annotation.Transactional
 import java.time.Clock
 import java.time.Instant
 import java.time.temporal.ChronoUnit
+import java.util.UUID
 
 @Service
 class OrderTransaction(
@@ -62,8 +63,12 @@ class OrderTransaction(
 }
 
 /**
- * 이미 산 사용자는 Redis 구매자 목록으로 먼저 걸러, 재고 차감(딜 행 락) 없이 기존 주문을 돌려준다.
- * 목록에 없으면 DB 경로로 처리한다. 중복 주문 INSERT가 유니크 제약에 걸리면 PostgreSQL 트랜잭션이 실패 상태가 되므로,
+ * DB 앞에서 Redis 재고 게이트(DealStockGate)로 거른다.
+ * - 이미 산 사용자는 재고 차감(딜 행 락) 없이 기존 주문을 돌려준다.
+ * - Redis 재고가 0이면 DB 커넥션 없이 품절로 거절한다. 이때는 기간·가격 사유보다 품절이 먼저 나간다.
+ * - 통과한 요청은 기준선과 같은 DB 경로로 확정한다. 커밋되면 예약 기록을 지우고, 주문이 만들어지지 않으면 예약을 되돌린다(settle).
+ *
+ * 중복 주문 INSERT가 유니크 제약에 걸리면 PostgreSQL 트랜잭션이 실패 상태가 되므로,
  * 주문 트랜잭션이 롤백되어 재고 차감이 되돌아간 뒤 기존 주문을 조회한다.
  * 구매자 목록에는 커밋이 끝난 주문만 기록한다.
  * 처리 시각은 Redis 확인보다 먼저 잡는다. Redis를 기다린 시간이 판매 기간 판정에 끼어들지 않게 하기 위해서다.
@@ -73,6 +78,7 @@ class OrderService(
     private val orderTransaction: OrderTransaction,
     private val orderRepository: OrderRepository,
     private val dealBuyers: DealBuyers,
+    private val stockGate: DealStockGate,
     private val clock: Clock,
 ) {
     fun place(
@@ -81,10 +87,40 @@ class OrderService(
         price: Long,
     ): OrderResult {
         val requestedAt = clock.instant().truncatedTo(ChronoUnit.MICROS)
-        if (dealBuyers.contains(dealId, userId)) {
-            findExisting(dealId, userId)?.let { return it }
-        }
+        val token = UUID.randomUUID().toString()
+        when (stockGate.reserve(dealId, userId, requestedAt, token)) {
+            DealStockGate.Decision.SOLD_OUT -> {
+                return OrderResult.Rejected(RejectReason.SOLD_OUT)
+            }
 
+            DealStockGate.Decision.BUYER -> {
+                // 목록에 있는데 DB에 주문이 없으면 예약 없이 DB 경로로 보낸다
+                findExisting(dealId, userId)?.let { return it }
+                return placeInDb(dealId, userId, price, requestedAt, token = null)
+            }
+
+            DealStockGate.Decision.RESERVED -> {
+                return placeInDb(dealId, userId, price, requestedAt, token)
+            }
+
+            DealStockGate.Decision.BYPASS -> {
+                return placeInDb(dealId, userId, price, requestedAt, token = null)
+            }
+        }
+    }
+
+    /**
+     * DB에서 이 요청의 주문이 만들어지지 않았으면 기존 주문을 먼저 조회한 뒤, Redis 정리(예약 반환, 확정 품절 표시, 구매자 기록)를
+     * 한 번에 한다. 정리를 나눠 하면 그 사이에 온 같은 사용자의 재시도가 기존 주문이 있는데도 품절을 받을 수 있다.
+     */
+    private fun placeInDb(
+        dealId: Long,
+        userId: Long,
+        price: Long,
+        requestedAt: Instant,
+        // 예약했으면 그 토큰, 아니면 null
+        token: String?,
+    ): OrderResult {
         val result =
             try {
                 orderTransaction.place(dealId, userId, price, requestedAt)
@@ -95,21 +131,28 @@ class OrderService(
                         .any { it.constraintName == Order.UNIQUE_DEAL_USER }
 
                 if (isDuplicate) {
-                    return findExisting(dealId, userId)
-                        ?.also { dealBuyers.add(dealId, userId) }
-                        ?: throw IllegalStateException("중복 위반인데 기존 주문 없음", e)
+                    val existing = findExisting(dealId, userId)
+                    stockGate.settle(dealId, userId, token, soldOut = false, hasOrder = existing != null)
+                    return existing ?: throw IllegalStateException("중복 위반인데 기존 주문 없음", e)
                 }
 
+                stockGate.settle(dealId, userId, token, soldOut = false, hasOrder = false)
+                throw e
+            } catch (e: Exception) {
+                stockGate.settle(dealId, userId, token, soldOut = false, hasOrder = false)
                 throw e
             }
 
         if (result is OrderResult.Created) {
-            dealBuyers.add(dealId, userId)
+            // 예약했다면 예약 기록 삭제와 구매자 기록을 한 번에 한다
+            if (token != null) stockGate.confirm(dealId, userId, token) else dealBuyers.add(dealId, userId)
             return result
         }
-        return findExisting(dealId, userId)
-            ?.also { dealBuyers.add(dealId, userId) }
-            ?: result
+
+        val existing = findExisting(dealId, userId)
+        val soldOut = result is OrderResult.Rejected && result.reason == RejectReason.SOLD_OUT
+        stockGate.settle(dealId, userId, token, soldOut, hasOrder = existing != null)
+        return existing ?: result
     }
 
     private fun findExisting(

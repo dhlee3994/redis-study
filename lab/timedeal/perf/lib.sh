@@ -24,8 +24,10 @@ seed_deals() {
     from generate_series(1, $deals) g;"
   # VACUUM은 트랜잭션 블록 안에서 못 돌므로 따로 실행
   psql_q "vacuum analyze time_deals"
-  # DB를 비웠으므로 구매자 목록도 비운다(남아 있으면 지운 주문을 가리킨다)
+  # DB를 비웠으므로 구매자 목록과 재고도 비운다(남아 있으면 지운 주문을 가리킨다)
   redis_q FLUSHDB
+  # 딜을 열 때 Redis 재고를 미리 채운다. 비워 두면 첫 요청들이 DB에서 채우느라 측정 시작 구간이 달라진다.
+  redis_q MSET $(for i in $(seq 1 "$deals"); do echo "timedeal:deal:$i:stock $stock"; done)
   psql_q "vacuum analyze orders"
 }
 
@@ -37,6 +39,7 @@ seed_existing_orders() {
     update time_deals set remaining_quantity = remaining_quantity - $users where id = 1;"
   # 앱으로 주문했다면 구매자 목록에도 있었을 것이므로 같이 넣는다
   redis_q SADD timedeal:deal:1:buyers $(seq 1 "$users")
+  redis_q DECRBY timedeal:deal:1:stock "$users"
   psql_q "vacuum analyze orders"
 }
 

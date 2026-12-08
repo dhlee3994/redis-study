@@ -16,7 +16,7 @@ import org.springframework.test.context.TestExecutionListeners
     listeners = [TestClockResetListener::class],
     mergeMode = TestExecutionListeners.MergeMode.MERGE_WITH_DEFAULTS,
 )
-@SpringBootTest
+@SpringBootTest(properties = ["timedeal.reconcile.enabled=false"])
 abstract class IntegrationSpec(
     body: FunSpec.() -> Unit,
 ) : FunSpec(body)
